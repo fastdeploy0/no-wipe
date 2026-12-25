@@ -56,21 +56,21 @@ const MESSAGE = CONFIG.message || t(
 
 // Commands that delete in bulk (bash, PowerShell and cmd).
 const DANGEROUS = [
-  { re: /\brm\s+(?:[^|;&\n]*\s)?-(?:[a-z]*r[a-z]*|-recursive)\b/i, name: t("recursive rm", "rm recursivo") },
+  { re: /(?<![\w-])rm\s+(?:[^|;&\n]*\s)?-(?:[a-z]*r[a-z]*|-recursive)\b/i, name: t("recursive rm", "rm recursivo") },
   { re: /\b(?:rmdir|rd)\b[^|;&\n]*\s\/s\b/i, name: "rmdir /s" },
   { re: /\b(?:del|erase)\b[^|;&\n]*\s\/s\b/i, name: "del /s" },
-  { re: /\b(?:remove-item|ri|rm|rmdir|del|erase|rd)\b[^|;&\n]*\s-r(?:ecurse|ecurs|ecur|ecu|ec|e)?\b/i, name: "Remove-Item -Recurse" },
+  { re: /(?<![\w-])(?:remove-item|ri|rm|rmdir|del|erase|rd)\b[^|;&\n]*\s-r(?:ecurse|ecurs|ecur|ecu|ec|e)?\b/i, name: "Remove-Item -Recurse" },
   { re: /\|\s*(?:remove-item|ri|rm|del)\b/i, name: t("file list piped into Remove-Item", "lista de arquivos jogada no Remove-Item") },
-  { re: /\b(?:remove-item|ri|rm|del|erase)\s[^|;&\n]*[*?]/i, name: t("delete with wildcard (*)", "apagar com coringa (*)") },
+  { re: /(?<![\w-])(?:remove-item|ri|rm|del|erase)\s[^|;&\n]*[*?]/i, name: t("delete with wildcard (*)", "apagar com coringa (*)") },
   { re: /\bfind\b[^|;&\n]*\s-delete\b/i, name: "find -delete" },
   { re: /\b(?:rimraf|del-cli|trash-cli)\b/i, name: "rimraf" },
-  { re: /\b(?:rmSync|rmdirSync|fs\.rm|fs\.rmdir|rmtree|shutil\.rmtree)\b/i, name: t("delete from a script (node/python)", "apagar por script (node/python)") },
-  { re: /\[(?:system\.)?io\.(?:directory|directoryinfo)\]::delete|\.delete\(\s*[^)]*\$?true\s*\)/i, name: t("delete folder via .NET ([IO.Directory]::Delete)", "apagar pasta pelo .NET ([IO.Directory]::Delete)") },
+  { re: /\b(?:rmSync|rmdirSync|fs\.rm|fs\.rmdir|rmtree|shutil\.rmtree)\b/i, name: t("delete from a script (node/python)", "apagar por script (node/python)"), script: true },
+  { re: /\[(?:system\.)?io\.(?:directory|directoryinfo)\]::delete|\.delete\(\s*[^)]*\$?true\s*\)/i, name: t("delete folder via .NET ([IO.Directory]::Delete)", "apagar pasta pelo .NET ([IO.Directory]::Delete)"), script: true },
   { re: /\bgit\s+clean\b[^|;&\n]*-[a-z]*f/i, name: "git clean -f" },
   { re: /\brobocopy\b[^|;&\n]*\/(?:mir|purge)\b/i, name: t("robocopy /MIR (mirroring deletes the target)", "robocopy /MIR (espelhar apaga o destino)") },
   { re: /\b(?:format-volume|clear-disk|diskpart|cipher\s+\/w)\b/i, name: t("format or wipe a disk", "formatar ou limpar disco") },
   { re: /\bformat\s+[a-z]:/i, name: t("format a drive", "format de unidade") },
-  { re: /\s-(?:enc|encodedcommand|e)\s+[a-z0-9+/=]{16,}/i, name: t("encoded PowerShell command (can't tell what it does)", "comando PowerShell codificado (não dá pra ler o que faz)") },
+  { re: /\s-(?:enc|encodedcommand)\s+[a-z0-9+/=]{16,}|\b(?:powershell|pwsh)\b[^\n]*\s-ec?\s+[a-z0-9+/=]{16,}/i, name: t("encoded PowerShell command (can't tell what it does)", "comando PowerShell codificado (não dá pra ler o que faz)") },
 ];
 
 function readInput() {
@@ -120,6 +120,85 @@ function isSafeDelete(cmd) {
   });
 }
 
+// Split at ; & | and line breaks outside quotes. Each piece says if a pipe feeds it.
+// 2>&1 and &> are redirections, not separators.
+function splitSegments(cmd) {
+  const segments = [];
+  let start = 0, quote = "", piped = false;
+  const push = (end) => { segments.push({ start, end, text: cmd.slice(start, end), piped }); };
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (quote) { if (c === quote) quote = ""; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (!";&|\n".includes(c) || (c === "&" && (cmd[i - 1] === ">" || cmd[i + 1] === ">"))) continue;
+    push(i);
+    const isPipe = c === "|" && cmd[i + 1] !== "|";
+    if (cmd[i + 1] === c) i++;
+    piped = isPipe;
+    start = i + 1;
+  }
+  push(cmd.length);
+  return segments;
+}
+
+const blank = (s) => s.replace(/[^\n]/g, " ");
+
+// The words that a search command looks for are data: grep "rm -rf" file.
+// A string that could hide a separator, a substitution or an escaped quote stays in the check.
+const SEARCH = /^\s*(?:rtk\s+)?(?:(?:git\s+)?(?:grep|egrep|rg)|findstr|select-string|sls|get-process|gps)\s/i;
+const PLAIN_STRING = /"[^"\n;&`\\]*(?:\\[^"'\n;&`][^"\n;&`\\]*)*"|'[^'\n;&]*'/g;
+function blankSearchWords(text) {
+  if (!SEARCH.test(text) || /\\["']|`/.test(text)) return text;
+  return text.replace(PLAIN_STRING, (s) => (/\$\(|\s\|\s/.test(s) ? s : blank(s)));
+}
+// PowerShell: Where-Object Name -match 'docker|diskpart'
+function blankMatchWords(text) {
+  return text.replace(/(\s-(?:not)?(?:match|like)\s+)'([^'\n;&]*)'/gi, (s, op, words) => (/\s\|\s/.test(words) ? s : op + blank(words) + "  "));
+}
+
+// The body of python/node <<'EOF' is a program: only the delete calls of those languages matter in it.
+// It goes through the whole check when the command can also run a shell.
+const RUNS_SHELL = /\b(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|source|eval|exec\w*|spawn\w*|popen|subprocess|system|child_process|__import__)\b|(?:^|[\s;&|])\.{1,2}\//i;
+function blankScriptBodies(cmd) {
+  if (RUNS_SHELL.test(cmd)) return cmd;
+  return cmd.replace(/((?:^|[\n;&|])[ \t]*(?:python3?|py|node)\b[^\n|]*<<-?[ \t]*(['"])(\w+)\2[^\n]*\n)([\s\S]*?)(\n[ \t]*\3[ \t]*(?=\n|$))/g,
+    (all, head, q, tag, body, tail) => (SCRIPT_DELETES.some((re) => re.test(body)) ? all : head + blank(body) + tail));
+}
+const SCRIPT_DELETES = DANGEROUS.filter((d) => d.script).map((d) => d.re);
+
+// A delete is free inside the scratchpad of a Claude Code session, given by a literal path:
+// no variable, no "..", no short name, at least one level below the scratchpad.
+const SCRATCHPAD = /^(?:[a-z]:|\/[a-z])\/users\/[^/]+\/appdata\/local\/temp\/claude\/(?:[^/]+\/){1,3}scratchpad\/+[^/*?]/i;
+const OUTSIDE_LITERAL = /[$%~`(){}<>\[\]'"]/;
+function isScratchpadDelete({ text, piped }) {
+  if (piped) return false;
+  const cmd = text.replace(/\s\d?>\s*(?:\/dev\/null|\$null)(?=\s|$)/gi, " ").replace(/\s2>&1(?=\s|$)/g, " ").trim();
+  if (!/^(?:rm|remove-item|ri)\s/i.test(cmd)) return false;
+  // Every quote must wrap a whole word.
+  if (/["']/.test(cmd.replace(/(^|\s)(["'])[^"']*\2(?=\s|$)/g, "$1"))) return false;
+  const targets = [];
+  const parts = split(cmd);
+  for (let i = 1; i < parts.length; i++) {
+    if (/^-(?:erroraction|ea)$/i.test(parts[i])) { i++; continue; }
+    if (/^-(?:include|exclude|filter)/i.test(parts[i])) return false;
+    if (!/^-/.test(parts[i])) targets.push(parts[i].replace(/\\/g, "/"));
+  }
+  return targets.length > 0 && targets.every((target) =>
+    !OUTSIDE_LITERAL.test(target) && !target.split("/").includes("..") && SCRATCHPAD.test(target));
+}
+
+// The command as the patterns see it, with the harmless parts blanked out.
+function checkedText(cmd) {
+  const code = blankScriptBodies(cmd);
+  let out = "", last = 0;
+  for (const segment of splitSegments(code)) {
+    out += code.slice(last, segment.start);
+    out += isScratchpadDelete(segment) ? blank(segment.text) : blankMatchWords(blankSearchWords(segment.text));
+    last = segment.end;
+  }
+  return out + code.slice(last);
+}
+
 // Extra hints explaining why the path is dangerous.
 function pathWarnings(cmd) {
   const w = [];
@@ -146,7 +225,8 @@ function main() {
   const project = PROJECT_DIR || input.cwd || process.cwd();
   const label = t("BLOCKED by no-wipe", "BLOQUEADO pelo no-wipe");
 
-  const segments = commandWords(cmd);
+  const checked = checkedText(cmd);
+  const segments = commandWords(checked);
   const banned = BLOCK.find((b) => hasSequence(segments, b.words));
   if (banned) {
     log(project, `BLOCKED (${banned.name}): ${cmd}`);
@@ -154,7 +234,7 @@ function main() {
     process.exit(2);
   }
 
-  const hit = DANGEROUS.find((p) => p.re.test(cmd));
+  const hit = DANGEROUS.find((p) => p.re.test(checked));
   if (!hit || isSafeDelete(cmd)) process.exit(0);
 
   log(project, `BLOCKED (${hit.name}): ${cmd}`);

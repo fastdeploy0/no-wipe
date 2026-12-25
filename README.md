@@ -72,6 +72,12 @@ npx no-wipe check "rm -rf C:/Users/USERNA~1"
 
 Optional keys: `message` (what the agent reads when blocked) and `lang` (`"en"` or `"pt"`; defaults to the system language).
 
+## What stays allowed
+
+- Text that only mentions a delete: the words a search looks for (`grep "rm -rf" file`), and a `python`/`node` heredoc that calls no shell and no delete function.
+- Container options: `docker run --rm`, `docker run -e NAME=value`. A delete inside the container is still blocked, because it can reach a mounted folder.
+- The scratchpad of a Claude Code session, one level below it or deeper, by a literal path. A path with a variable is still blocked.
+
 ## Limits
 
 Rules and hooks read the command text. They catch the known cases but are not a complete security boundary. Combine them with:
