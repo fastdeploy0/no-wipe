@@ -121,15 +121,25 @@ function isSafeDelete(cmd) {
 }
 
 // Split at ; & | and line breaks outside quotes. Each piece says if a pipe feeds it.
-// 2>&1 and &> are redirections, not separators.
-function splitSegments(cmd) {
+// 2>&1 and &> are redirections, not separators. A comment and a heredoc body stay in the piece where they start:
+// an apostrophe in them ("don't") opens no quote.
+function splitSegments(cmd, tool) {
   const segments = [];
+  const heredocs = new Map(heredocBodies(cmd));
+  const escape = tool === "PowerShell" ? "`" : "\\";
   let start = 0, quote = "", piped = false;
   const push = (end) => { segments.push({ start, end, text: cmd.slice(start, end), piped }); };
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i];
+    if (c === escape && quote !== "'") { i++; continue; }
     if (quote) { if (c === quote) quote = ""; continue; }
     if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === "#" && (i === 0 || /[\s;&|]/.test(cmd[i - 1]))) {
+      const lineEnd = cmd.indexOf("\n", i);
+      i = (lineEnd < 0 ? cmd.length : lineEnd) - 1;
+      continue;
+    }
+    if (heredocs.has(i)) { i = heredocs.get(i) - 1; continue; }
     if (!";&|\n".includes(c) || (c === "&" && (cmd[i - 1] === ">" || cmd[i + 1] === ">"))) continue;
     push(i);
     const isPipe = c === "|" && cmd[i + 1] !== "|";
@@ -139,6 +149,17 @@ function splitSegments(cmd) {
   }
   push(cmd.length);
   return segments;
+}
+// Where each heredoc body starts and ends. Without the closing word, it goes to the end of the command.
+function heredocBodies(cmd) {
+  const bodies = [];
+  for (const m of cmd.matchAll(/(?<!<)<<(?!<)-?[ \t]*(['"]?)([\w-]+)\1/g)) {
+    const from = cmd.indexOf("\n", m.index);
+    if (from < 0) continue;
+    const close = new RegExp("\\n[ \\t]*" + m[2] + "[ \\t]*(?=\\n|$)").exec(cmd.slice(from));
+    bodies.push([from, close ? from + close.index + close[0].length : cmd.length]);
+  }
+  return bodies;
 }
 
 const blank = (s) => s.replace(/[^\n]/g, " ");
@@ -166,11 +187,42 @@ function blankScriptBodies(cmd) {
 }
 const SCRIPT_DELETES = DANGEROUS.filter((d) => d.script).map((d) => d.re);
 
-// A delete is free inside the scratchpad of a Claude Code session, given by a literal path:
-// no variable, no "..", no short name, at least one level below the scratchpad.
+// A delete is free inside the scratchpad of a Claude Code session, given by a literal path or by a variable that the
+// same command sets to one: no "..", no short name, at least one level below the scratchpad.
 const SCRATCHPAD = /^(?:[a-z]:|\/[a-z])\/users\/[^/]+\/appdata\/local\/temp\/claude\/(?:[^/]+\/){1,3}scratchpad\/+[^/*?]/i;
 const OUTSIDE_LITERAL = /[$%~`(){}<>\[\]'"]/;
-function isScratchpadDelete({ text, piped }) {
+// Variables that surely hold a literal path: set at the very start of the command, once, as a statement of their own.
+// The syntax must be the one of the tool, or the variable would be empty when the delete runs.
+const ASSIGNMENT = {
+  Bash: /^\s*([A-Za-z_]\w*)=(?:"([^"\\]*)"|'([^'\\]*)'|([^\s"'\\]+))\s*$/,
+  PowerShell: /^\s*\$([A-Za-z_]\w*)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*$/,
+};
+// Commands that change a variable without "=".
+const REASSIGNS = {
+  Bash: "read|for|unset|local|declare|typeset|mapfile|readarray|select|getopts|printf",
+  PowerShell: "for|foreach|param|set-variable|sv|remove-variable|clear-variable",
+};
+function literalVariables(cmd, segments, tool) {
+  const found = new Map();
+  const shape = ASSIGNMENT[tool];
+  if (!shape || /\b(?:eval|source|iex|invoke-expression)\b|(?:^|[\s;&|])\.\s/i.test(cmd)) return found;
+  for (const { text, end } of segments) {
+    if (!text.trim()) continue;
+    const m = shape.exec(text);
+    // "S=x &" and "S=x |" set the variable in another process.
+    if (!m || !/^(?:;|\n|&&|$)/.test(cmd.slice(end))) break;
+    const value = m[2] ?? m[3] ?? m[4];
+    const flags = tool === "Bash" ? "g" : "gi";
+    const writes = cmd.match(new RegExp("(?<![\\w-])" + m[1] + "\\s*(?:[-+*/%?:]|\\?\\?)?=", flags)) || [];
+    const others = new RegExp("\\b(?:" + REASSIGNS[tool] + ")\\b[^\\n;]*(?<!\\w)" + m[1] + "\\b", flags).test(cmd);
+    if (writes.length === 1 && !others && !/\s/.test(value) && !OUTSIDE_LITERAL.test(value)) found.set(m[1], value);
+  }
+  return found;
+}
+function resolveVariables(target, variables) {
+  return target.replace(/\$(?:\{(\w+)\}|(\w+))/g, (all, braced, plain) => variables.get(braced ?? plain) ?? all);
+}
+function isScratchpadDelete({ text, piped }, variables) {
   if (piped) return false;
   const cmd = text.replace(/\s\d?>\s*(?:\/dev\/null|\$null)(?=\s|$)/gi, " ").replace(/\s2>&1(?=\s|$)/g, " ").trim();
   if (!/^(?:rm|remove-item|ri)\s/i.test(cmd)) return false;
@@ -181,19 +233,21 @@ function isScratchpadDelete({ text, piped }) {
   for (let i = 1; i < parts.length; i++) {
     if (/^-(?:erroraction|ea)$/i.test(parts[i])) { i++; continue; }
     if (/^-(?:include|exclude|filter)/i.test(parts[i])) return false;
-    if (!/^-/.test(parts[i])) targets.push(parts[i].replace(/\\/g, "/"));
+    if (!/^-/.test(parts[i])) targets.push(resolveVariables(parts[i], variables).replace(/\\/g, "/"));
   }
   return targets.length > 0 && targets.every((target) =>
     !OUTSIDE_LITERAL.test(target) && !target.split("/").includes("..") && SCRATCHPAD.test(target));
 }
 
 // The command as the patterns see it, with the harmless parts blanked out.
-function checkedText(cmd) {
+function checkedText(cmd, tool) {
   const code = blankScriptBodies(cmd);
+  const segments = splitSegments(code, tool);
+  const variables = literalVariables(cmd, segments, tool);
   let out = "", last = 0;
-  for (const segment of splitSegments(code)) {
+  for (const segment of segments) {
     out += code.slice(last, segment.start);
-    out += isScratchpadDelete(segment) ? blank(segment.text) : blankMatchWords(blankSearchWords(segment.text));
+    out += isScratchpadDelete(segment, variables) ? blank(segment.text) : blankMatchWords(blankSearchWords(segment.text));
     last = segment.end;
   }
   return out + code.slice(last);
@@ -225,7 +279,7 @@ function main() {
   const project = PROJECT_DIR || input.cwd || process.cwd();
   const label = t("BLOCKED by no-wipe", "BLOQUEADO pelo no-wipe");
 
-  const checked = checkedText(cmd);
+  const checked = checkedText(cmd, input.tool_name);
   const segments = commandWords(checked);
   const banned = BLOCK.find((b) => hasSequence(segments, b.words));
   if (banned) {

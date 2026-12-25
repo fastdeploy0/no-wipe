@@ -76,7 +76,7 @@ Optional keys: `message` (what the agent reads when blocked) and `lang` (`"en"` 
 
 - Text that only mentions a delete: the words a search looks for (`grep "rm -rf" file`), and a `python`/`node` heredoc that calls no shell and no delete function.
 - Container options: `docker run --rm`, `docker run -e NAME=value`. A delete inside the container is still blocked, because it can reach a mounted folder.
-- The scratchpad of a Claude Code session, one level below it or deeper, by a literal path. A path with a variable is still blocked.
+- The scratchpad of a Claude Code session, one level below it or deeper, by a literal path or by a variable that the same command sets to one, once, before anything else (`S="C:/.../scratchpad"; rm -rf "$S/probe"`). Any other variable is still blocked.
 
 ## Limits
 
